@@ -20,6 +20,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from typing import Any, Dict, List, Optional, Union
 
@@ -35,7 +36,11 @@ logger = logging.getLogger(__name__)
 
 # Cache store: cache_key -> (timestamp, result_dict)
 _RECOMMENDATION_CACHE: Dict[str, tuple[float, Dict[str, Any]]] = {}
+_CACHE_LOCK = threading.Lock()
+_IN_FLIGHT: Dict[str, tuple[threading.Event, Dict[str, Any]]] = {}
+_IN_FLIGHT_LOCK = threading.Lock()
 CACHE_TTL_SECONDS = 300  # 5 minutes
+FALLBACK_CACHE_TTL_SECONDS = 30  # Retry AI sooner after transient failures
 
 
 def _generate_cache_key(comparison_name: str, offers: List[Any], persona: str) -> str:
@@ -62,12 +67,19 @@ def _get_gemini_client():
         client = genai.Client(
             api_key=api_key,
             http_options=types.HttpOptions(
-                timeout=12000,
+                timeout=20000,
                 retry_options=types.HttpRetryOptions(attempts=1),
             ),
         )
-        preferred = os.getenv("GEMINI_MODEL", "gemini-flash-lite-latest").strip()
-        candidates = [m for m in ["gemini-flash-lite-latest", preferred, "gemini-flash-latest", "gemini-3.8-flash"] if m]
+        preferred = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
+        deprecated_aliases = {"gemini-flash-lite-latest", "gemini-flash-latest"}
+        raw_candidates = [
+            preferred if preferred and preferred not in deprecated_aliases else None,
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3.5-flash",
+        ]
+        candidates = [m for m in raw_candidates if m]
         seen = set()
         unique_models = [m for m in candidates if not (m in seen or seen.add(m))]
         return client, unique_models
@@ -193,112 +205,142 @@ def analyze_recommendation_with_gemini(
 
     # Check cache
     cache_key = _generate_cache_key(comparison_name, offers, persona)
-    cached = _RECOMMENDATION_CACHE.get(cache_key)
-    if cached:
-        timestamp, cached_result = cached
-        if time.time() - timestamp < CACHE_TTL_SECONDS:
-            return cached_result
+    with _CACHE_LOCK:
+        cached = _RECOMMENDATION_CACHE.get(cache_key)
+        if cached:
+            timestamp, cached_result = cached
+            ttl = CACHE_TTL_SECONDS if cached_result.get("ai_powered") else FALLBACK_CACHE_TTL_SECONDS
+            if time.time() - timestamp < ttl:
+                return cached_result
 
-    # Try Gemini AI evaluation
-    client, candidate_models = _get_gemini_client()
-    if client and candidate_models:
-        try:
-            from google.genai import types
+    # In-flight deduplication (prevents duplicate Gemini calls on concurrent requests)
+    with _IN_FLIGHT_LOCK:
+        if cache_key in _IN_FLIGHT:
+            event, container = _IN_FLIGHT[cache_key]
+            is_initiator = False
+        else:
+            event = threading.Event()
+            container = {}
+            _IN_FLIGHT[cache_key] = (event, container)
+            is_initiator = True
 
-            payload_json = _build_prompt_payload(comparison_name, offers, persona)
-            prompt = (
-                f"{AI_RECOMMENDATION_SYSTEM_INSTRUCTION}\n\n"
-                f"Evaluate the following product comparison input and return the specified JSON:\n"
-                f"{payload_json}"
-            )
+    if not is_initiator:
+        event.wait(timeout=25)
+        if "result" in container:
+            return container["result"]
 
-            response = None
-            active_model = None
+    try:
+        # Try Gemini AI evaluation
+        client, candidate_models = _get_gemini_client()
+        if client and candidate_models:
+            try:
+                from google.genai import types
 
-            for m_candidate in candidate_models:
-                try:
-                    response = client.models.generate_content(
-                        model=m_candidate,
-                        contents=prompt,
-                        config=types.GenerateContentConfig(
-                            response_mime_type="application/json",
-                            temperature=0.1,
-                            max_output_tokens=650,
-                            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                        ),
-                    )
-                    if response and response.text:
-                        active_model = m_candidate
-                        break
-                except Exception as m_err:
-                    logger.info(f"[SmartBuy AI] Model {m_candidate} unavailable ({m_err}), trying next candidate...")
+                payload_json = _build_prompt_payload(comparison_name, offers, persona)
+                prompt = (
+                    f"{AI_RECOMMENDATION_SYSTEM_INSTRUCTION}\n\n"
+                    f"Evaluate the following product comparison input and return the specified JSON:\n"
+                    f"{payload_json}"
+                )
 
-            if not response or not response.text:
-                raise RuntimeError("All Gemini model candidates failed or returned empty text.")
+                response = None
+                active_model = None
+                last_errors = []
 
-            raw_text = response.text.strip()
-            # Clean possible markdown fence if any
-            if raw_text.startswith("```"):
-                raw_text = re.sub(r"^```(?:json)?\s*", "", raw_text)
-                raw_text = re.sub(r"\s*```$", "", raw_text)
+                for m_candidate in candidate_models:
+                    try:
+                        response = client.models.generate_content(
+                            model=m_candidate,
+                            contents=prompt,
+                            config=types.GenerateContentConfig(
+                                response_mime_type="application/json",
+                                temperature=0.1,
+                                max_output_tokens=650,
+                                automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                            ),
+                        )
+                        if response and response.text:
+                            active_model = m_candidate
+                            break
+                        last_errors.append(f"{m_candidate}: empty response")
+                    except Exception as m_err:
+                        last_errors.append(f"{m_candidate}: {m_err}")
+                        logger.info(f"[SmartBuy AI] Model {m_candidate} unavailable ({m_err}), trying next candidate...")
 
-            ai_data = json.loads(raw_text)
+                if not response or not response.text:
+                    raise RuntimeError("All Gemini model candidates failed or returned empty text: " + " | ".join(last_errors))
 
-            # Map AI output back to rich offer structures
-            winner_idx = int(ai_data.get("winner_index", 0))
-            offer_scores_map = {item.get("index"): item for item in ai_data.get("offer_scores", [])}
+                raw_text = response.text.strip()
+                # Clean possible markdown fence if any
+                if raw_text.startswith("```"):
+                    raw_text = re.sub(r"^```(?:json)?\s*", "", raw_text)
+                    raw_text = re.sub(r"\s*```$", "", raw_text)
 
-            # Build enriched offer objects by combining base offer fields with AI scores
-            enriched_offers = []
-            for idx, orig_offer in enumerate(offers):
-                # Baseline rule score for default fallbacks
-                base_scored = rule_based_score_offer(orig_offer, offers, persona=persona)
-                ai_score_info = offer_scores_map.get(idx, {})
+                ai_data = json.loads(raw_text)
 
-                composite = float(ai_score_info.get("composite_score", base_scored["composite_score"]))
-                factor_scores = ai_score_info.get("factor_scores") or base_scored["factor_scores"]
-                pros = ai_score_info.get("pros") or base_scored["pros"]
-                cons = ai_score_info.get("cons") or base_scored["cons"]
+                # Map AI output back to rich offer structures
+                winner_idx = int(ai_data.get("winner_index", 0))
+                offer_scores_map = {item.get("index"): item for item in ai_data.get("offer_scores", [])}
 
-                enriched_offer = {
-                    **base_scored,
-                    "composite_score": round(composite, 1),
-                    "factor_scores": factor_scores,
-                    "pros": pros,
-                    "cons": cons,
+                # Build enriched offer objects by combining base offer fields with AI scores
+                enriched_offers = []
+                for idx, orig_offer in enumerate(offers):
+                    # Baseline rule score for default fallbacks
+                    base_scored = rule_based_score_offer(orig_offer, offers, persona=persona)
+                    ai_score_info = offer_scores_map.get(idx, {})
+
+                    composite = float(ai_score_info.get("composite_score", base_scored["composite_score"]))
+                    factor_scores = ai_score_info.get("factor_scores") or base_scored["factor_scores"]
+                    pros = ai_score_info.get("pros") or base_scored["pros"]
+                    cons = ai_score_info.get("cons") or base_scored["cons"]
+
+                    enriched_offer = {
+                        **base_scored,
+                        "composite_score": round(composite, 1),
+                        "factor_scores": factor_scores,
+                        "pros": pros,
+                        "cons": cons,
+                    }
+                    enriched_offers.append(enriched_offer)
+
+                # Separate winner and alternatives
+                winner = enriched_offers[winner_idx] if 0 <= winner_idx < len(enriched_offers) else enriched_offers[0]
+                alternatives = [o for i, o in enumerate(enriched_offers) if i != winner_idx]
+                # Sort alternatives by composite score descending
+                alternatives.sort(key=lambda x: x["composite_score"], reverse=True)
+
+                result = {
+                    "product_name": comparison_name,
+                    "image_url": comparison_image or winner.get("image_url"),
+                    "persona": persona,
+                    "confidence": ai_data.get("confidence", "High"),
+                    "winner": winner,
+                    "alternatives": alternatives,
+                    "verdict_summary": ai_data.get("verdict_summary") or "",
+                    "tradeoff_analysis": ai_data.get("tradeoff_analysis") or "",
+                    "ai_powered": True,
+                    "model_used": active_model or "gemini",
                 }
-                enriched_offers.append(enriched_offer)
 
-            # Separate winner and alternatives
-            winner = enriched_offers[winner_idx] if 0 <= winner_idx < len(enriched_offers) else enriched_offers[0]
-            alternatives = [o for i, o in enumerate(enriched_offers) if i != winner_idx]
-            # Sort alternatives by composite score descending
-            alternatives.sort(key=lambda x: x["composite_score"], reverse=True)
+                # Cache the successful AI result
+                with _CACHE_LOCK:
+                    _RECOMMENDATION_CACHE[cache_key] = (time.time(), result)
+                container["result"] = result
+                return result
 
-            result = {
-                "product_name": comparison_name,
-                "image_url": comparison_image or winner.get("image_url"),
-                "persona": persona,
-                "confidence": ai_data.get("confidence", "High"),
-                "winner": winner,
-                "alternatives": alternatives,
-                "verdict_summary": ai_data.get("verdict_summary") or "",
-                "tradeoff_analysis": ai_data.get("tradeoff_analysis") or "",
-                "ai_powered": True,
-                "model_used": active_model or "gemini",
-            }
+            except Exception as exc:
+                logger.warning(f"[SmartBuy AI] Gemini recommendation failed, falling back to rule engine: {exc}")
 
-            # Cache the successful AI result
-            _RECOMMENDATION_CACHE[cache_key] = (time.time(), result)
-            return result
+        # Fallback: Rule-based recommendation engine
+        base_result = rule_based_analyze(comparison_or_offers, persona=persona)
+        base_result["ai_powered"] = False
+        base_result["fallback_reason"] = "Gemini API unavailable or key not configured"
 
-        except Exception as exc:
-            logger.warning(f"[SmartBuy AI] Gemini recommendation failed, falling back to rule engine: {exc}")
-
-    # Fallback: Rule-based recommendation engine
-    base_result = rule_based_analyze(comparison_or_offers, persona=persona)
-    base_result["ai_powered"] = False
-    base_result["fallback_reason"] = "Gemini API unavailable or key not configured"
-
-    _RECOMMENDATION_CACHE[cache_key] = (time.time(), base_result)
-    return base_result
+        with _CACHE_LOCK:
+            _RECOMMENDATION_CACHE[cache_key] = (time.time(), base_result)
+        container["result"] = base_result
+        return base_result
+    finally:
+        event.set()
+        with _IN_FLIGHT_LOCK:
+            _IN_FLIGHT.pop(cache_key, None)

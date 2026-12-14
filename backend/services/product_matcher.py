@@ -150,11 +150,12 @@ MAIN_PRODUCT_ANCHORS = {
     "machine", "washer", "dryer", "dishwasher", "microwave", "oven", "airconditioner",
     "conditioner", "fan", "cooler", "vacuum", "iron", "kettle", "mixer", "grinder",
     "toaster", "airfryer", "blender", "waterpurifier", "purifier", "geyser", "heater",
-    "bicycle", "cycle", "treadmill", "camera", "lens",
+    "bicycle", "cycle", "treadmill", "camera", "lens", "pendrive", "flashdrive",
 }
 
 # Specific category signatures. Longest/specific categories are evaluated first.
 CATEGORY_SIGNATURES = [
+    ("storage_drive", {"pendrive", "pen drive", "flash drive", "memory card", "sd card", "microsd", "external ssd", "external hard drive", "hard disk"}),
     ("washing_machine", {"washing machine", "washer", "washing"}),
     ("dishwasher", {"dishwasher"}),
     ("refrigerator", {"refrigerator", "fridge", "freezer"}),
@@ -334,6 +335,15 @@ def _detect_role(product: Dict[str, Any]) -> str:
             if non_main_accessory:
                 return "accessory"
             return "main"
+        # Storage drives (e.g. Flipkart pendrive titles ending in "Plastic Case")
+        # describe their housing material with "case", not a separate cover/case.
+        if (
+            ("pendrive" in tokens or _contains_phrase(text, "pen drive") or _contains_phrase(text, "flash drive"))
+            and accessory_hits == {"case"}
+            and not (tokens & {"pouch", "holder", "organizer", "cover", "sleeve", "bag"})
+            and not _contains_phrase(text, "case for")
+        ):
+            return "main"
         return "accessory"
 
     if main_hits:
@@ -372,27 +382,28 @@ def _extract_quantity_attributes(text: str) -> Dict[str, str]:
     elif re.search(r"\bsingle\s*pack\b", text):
         attrs["pack_count"] = "1"
 
-    # Weight in grams / kg (e.g. 100g, 100 gm, 1kg, 250g)
-    kg_match = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:kg|kgs|kilograms?)\b", text)
+    # Weight in grams / kg (e.g. 100g, 100 gm, 1kg, 250g).
+    # Disallow leading-zero numbers like "032g" from model codes (SDCZ50-032G-I35).
+    kg_match = re.search(r"\b([1-9]\d*(?:\.\d+)?|0\.\d+)\s*(?:kg|kgs|kilograms?)\b", text)
     if kg_match:
-        g_val = int(float(kg_match.group(1)) * 1000)
+        g_val = int(round(float(kg_match.group(1)) * 1000))
         attrs["unit_weight_g"] = f"{g_val}g"
-        attrs["capacity_kg"] = f"{kg_match.group(1)}kg"
+        attrs["capacity_kg"] = f"{float(kg_match.group(1)):g}kg"
     else:
-        g_match = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:g|gm|gms|grams?)\b", text)
+        g_match = re.search(r"\b([1-9]\d*(?:\.\d+)?|0\.\d+)\s*(?:g|gm|gms|grams?)\b", text)
         if g_match:
-            attrs["unit_weight_g"] = f"{int(float(g_match.group(1)))}g"
+            attrs["unit_weight_g"] = f"{int(round(float(g_match.group(1))))}g"
 
     # Volume in ml / liters (e.g. 100ml, 1l, 500ml)
-    l_match = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:l|ltr|litres?|liters?)\b", text)
+    l_match = re.search(r"\b([1-9]\d*(?:\.\d+)?|0\.\d+)\s*(?:l|ltr|litres?|liters?)\b", text)
     if l_match:
-        ml_val = int(float(l_match.group(1)) * 1000)
+        ml_val = int(round(float(l_match.group(1)) * 1000))
         attrs["unit_volume_ml"] = f"{ml_val}ml"
-        attrs["capacity_l"] = f"{l_match.group(1)}l"
+        attrs["capacity_l"] = f"{float(l_match.group(1)):g}l"
     else:
-        ml_match = re.search(r"\b(\d+(?:\.\d+)?)\s*(?:ml|millilitres?|milliliters?)\b", text)
+        ml_match = re.search(r"\b([1-9]\d*(?:\.\d+)?|0\.\d+)\s*(?:ml|millilitres?|milliliters?)\b", text)
         if ml_match:
-            attrs["unit_volume_ml"] = f"{int(float(ml_match.group(1)))}ml"
+            attrs["unit_volume_ml"] = f"{int(round(float(ml_match.group(1))))}ml"
 
     # Unit count (e.g. 60 capsules, 100 wipes)
     count_match = re.search(r"\b(\d+)\s*(?:tablets?|capsules?|softgels?|gummies|sheets?|wipes?|pods?|strips?|diapers?|condoms?)\b", text)
@@ -432,18 +443,23 @@ def _extract_quantity_attributes(text: str) -> Dict[str, str]:
     if gpu:
         attrs["gpu"] = _clean_text(gpu.group(1))
 
-    # Storage can also appear as "256 GB" without the word storage.
+    # Storage can also appear as "16GB", "32 GB", "256 GB", or "1TB" without the word storage.
     if "storage" not in attrs:
-        for m in re.finditer(r"\b(64|128|256|512|1024|2048)\s*(gb|tb)\b", text):
-            after = text[m.end():m.end() + 12]
-            before = text[max(0, m.start() - 12):m.start()]
-            if re.search(r"\b(ram|memory)\b", after):
+        storage_candidates: List[Tuple[float, str]] = []
+        for m in re.finditer(r"\b([1-9]\d*(?:\.\d+)?)\s*(gb|tb)\b", text):
+            after = text[m.end():m.end() + 16]
+            before = text[max(0, m.start() - 16):m.start()]
+            if re.search(r"\b(ram|memory|vram|ddr\d*|lpddr\d*|gddr\d*|graphics)\b", after):
                 continue
-            # A preceding number + GB RAM pattern is not storage.
-            if re.search(r"\b(ram|memory)\s*$", before):
+            if re.search(r"\b(ram|memory|vram|gpu|graphics|rtx\s*\d+|gtx\s*\d+|rx\s*\d+)\s*$", before):
                 continue
-            attrs["storage"] = " ".join(m.groups())
-            break
+            val_gb = float(m.group(1)) * (1024.0 if m.group(2) == "tb" else 1.0)
+            storage_candidates.append((val_gb, f"{m.group(1)} {m.group(2)}"))
+        if storage_candidates:
+            # When both RAM and storage appear without "RAM" (e.g. "16GB 1TB"),
+            # the larger capacity is storage.
+            storage_candidates.sort(key=lambda item: item[0], reverse=True)
+            attrs["storage"] = storage_candidates[0][1]
 
     return attrs
 
@@ -597,19 +613,23 @@ def _model_fingerprints(product: Dict[str, Any]) -> Set[str]:
     fingerprints: Set[str] = set()
     compact_full = re.sub(r"[^a-z0-9]+", " ", raw)
     tokens = compact_full.split()
-    spec_re = re.compile(r"^\d+(?:gb|tb|kg|mah|hz|rpm|gib|ml|w|v)$")
+    spec_re = re.compile(r"^\d+(?:\.\d+)?(?:gb|tb|kg|mah|hz|rpm|gib|ml|w|v)$")
+    non_model_re = re.compile(r"^(?:\d+y(?:r|rs|ear|ears)?|usb\d*|bt\d*|hdmi\d*|v\d+|gen\d+|class\d+)$")
     network_tokens = {"4g", "5g", "wifi", "6g"}
     for token in tokens:
-        if token in network_tokens or spec_re.fullmatch(token):
+        if token in network_tokens or spec_re.fullmatch(token) or non_model_re.fullmatch(token):
             continue
         if re.search(r"[a-z]", token) and re.search(r"\d", token) and 2 <= len(token) <= 20:
             fingerprints.add(token)
     # Join a short alpha token immediately before a numeric/alphanumeric token.
     for i in range(len(tokens) - 1):
         if (re.fullmatch(r"[a-z]{1,6}", tokens[i])
+                and tokens[i] not in VARIANT_WORDS
+                and tokens[i] not in GENERIC_WORDS
                 and re.search(r"\d", tokens[i + 1])
                 and tokens[i + 1] not in network_tokens
-                and not spec_re.fullmatch(tokens[i + 1])):
+                and not spec_re.fullmatch(tokens[i + 1])
+                and not non_model_re.fullmatch(tokens[i + 1])):
             joined = tokens[i] + tokens[i + 1]
             if 3 <= len(joined) <= 20:
                 fingerprints.add(joined)
@@ -766,8 +786,21 @@ def _extract_variant_spec(product: Dict[str, Any]) -> Dict[str, str]:
         ("size", "size"), ("storage", "storage"), ("ram", "ram"),
     ):
         val = product.get(src_key)
-        if val and str(val).strip() and dest_key not in spec:
-            spec[dest_key] = _clean_text(val)
+        if not val or not str(val).strip():
+            continue
+        cleaned_val = _clean_text(val)
+        if dest_key == "size" and re.fullmatch(r"\d+(?:\.\d+)?\s*(?:gb|tb)", cleaned_val):
+            # Treat storage-shaped `size` values as storage only when title/text lacked storage.
+            if "storage" not in spec:
+                spec["storage"] = cleaned_val
+            continue
+        if dest_key not in spec:
+            spec[dest_key] = cleaned_val
+
+    if detect_category(product) == "shoe":
+        m = re.search(r"\b(?:uk|us|eu)\s*(\d+(?:\.5)?)\b|\bsize\s*(\d+(?:\.5)?)\b", text)
+        if m:
+            spec["shoe_size"] = next(g for g in m.groups() if g)
 
     return spec
 
@@ -956,8 +989,12 @@ def _normalize_attr(key: str, value: str) -> str:
         m = re.search(r"(\d+(?:\.\d+)?)\s*(tb|gb)", value)
         if m:
             n = float(m.group(1)) * (1024 if m.group(2) == "tb" else 1)
-            return str(int(n)) + "gb"
-    if key in {"ram", "capacity_kg", "capacity_l", "battery", "power", "rpm", "screen_size", "refresh_rate", "shoe_size"}:
+            return f"{n:g}gb"
+    if key in {
+        "ram", "capacity_kg", "capacity_l", "unit_weight_g", "unit_volume_ml",
+        "pack_count", "unit_count", "battery", "power", "rpm",
+        "screen_size", "refresh_rate", "shoe_size", "gpu", "processor",
+    }:
         return re.sub(r"\s+", "", value)
     return re.sub(r"\s+", " ", value).strip()
 
@@ -1096,20 +1133,33 @@ def calculate_pair_match(
             hard_reject = True
             reasons.append("different product families")
 
-    # 5) Pack / unit count mismatch is a hard reject.
-    # "Pack of 2" vs "Pack of 4" or "60 capsules" vs "120 capsules" are
-    # fundamentally different SKUs, not variants of the same product.
+    # 5) Hard variant / SKU mismatch is a hard reject.
+    # Different pack counts, unit counts, storage capacities, RAM, weights,
+    # volumes, screen sizes, shoe sizes, or CPU/GPU tiers are different SKUs,
+    # not comparable price listings for the same item.
+    hard_variant_keys = (
+        "pack_count",
+        "unit_count",
+        "storage",
+        "ram",
+        "capacity_kg",
+        "capacity_l",
+        "unit_weight_g",
+        "unit_volume_ml",
+        "screen_size",
+        "shoe_size",
+        "size",
+        "processor",
+        "gpu",
+    )
     if not identifier_match and not hard_reject:
-        pc_a = variant_a.get("pack_count")
-        pc_b = variant_b.get("pack_count")
-        if pc_a and pc_b and pc_a != pc_b:
-            hard_reject = True
-            reasons.append(f"different pack count: {pc_a} vs {pc_b}")
-        uc_a = variant_a.get("unit_count")
-        uc_b = variant_b.get("unit_count")
-        if uc_a and uc_b and uc_a != uc_b:
-            hard_reject = True
-            reasons.append(f"different unit count: {uc_a} vs {uc_b}")
+        conflict_set = set(variant_conflicts)
+        for v_key in hard_variant_keys:
+            if v_key in conflict_set:
+                hard_reject = True
+                reasons.append(
+                    f"different {v_key.replace('_', ' ')}: {variant_a.get(v_key)} vs {variant_b.get(v_key)}"
+                )
 
     # A pair with no meaningful identity evidence should not pass merely because
     # both titles say the same generic category.
@@ -1387,8 +1437,11 @@ def _production_tests() -> List[Tuple[str, Dict[str, Any], Dict[str, Any], bool]
         tests.append((name, a, b, expected))
 
     # Phones
-    add("S25 exact variant", *_pair(
+    add("S25 different storage variant", *_pair(
         "Galaxy S25 5G (Navy, 12GB RAM, 128GB Storage)",
+        "Samsung Galaxy S25 5G (Icyblue, 256 GB)", "Samsung", "Samsung"), False)
+    add("S25 same variant diff color", *_pair(
+        "Galaxy S25 5G (Navy, 12GB RAM, 256GB Storage)",
         "Samsung Galaxy S25 5G (Icyblue, 256 GB)", "Samsung", "Samsung"), True)
     add("S25 color wording", *_pair(
         "Samsung Galaxy S25 5G 256GB Silver Shadow",
@@ -1411,7 +1464,7 @@ def _production_tests() -> List[Tuple[str, Dict[str, Any], Dict[str, Any], bool]
     # Washing machines / appliances
     add("Whirlpool washing machine 6 vs 7 kg", *_pair(
         "Whirlpool 6 kg Magic Clean 5 Star Fully Automatic Top Load Washing Machine",
-        "Whirlpool 7 kg Magic Clean 5 Star Fully Automatic Top Load Washing Machine", "Whirlpool", "Whirlpool"), True)
+        "Whirlpool 7 kg Magic Clean 5 Star Fully Automatic Top Load Washing Machine", "Whirlpool", "Whirlpool"), False)
     add("Whirlpool washing machine different color", *_pair(
         "Whirlpool 7 kg Magic Clean Fully Automatic Top Load Washing Machine Black",
         "Whirlpool 7 kg Magic Clean Fully Automatic Top Load Washing Machine Grey", "Whirlpool", "Whirlpool"), True)
@@ -1445,7 +1498,7 @@ def _production_tests() -> List[Tuple[str, Dict[str, Any], Dict[str, Any], bool]
         "ASUS TUF A15 Gaming Laptop Ryzen 7 7445HS RTX3050 16 GB 1TB SSD", "ASUS", "ASUS"), True)
     add("TUF A15 different GPU/config", *_pair(
         "ASUS TUF A15 Ryzen 7 7445HS RTX 3050 16GB 1TB",
-        "ASUS TUF A15 Ryzen 7 7435HS RTX 2050 8GB 512GB", "ASUS", "ASUS"), True)
+        "ASUS TUF A15 Ryzen 7 7435HS RTX 2050 8GB 512GB", "ASUS", "ASUS"), False)
     add("TUF vs Vivobook", *_pair(
         "ASUS TUF A15 Ryzen 7 7445HS RTX 3050",
         "ASUS Vivobook 15 Core i5 16GB 1TB", "ASUS", "ASUS"), False)
@@ -1497,6 +1550,20 @@ def _production_tests() -> List[Tuple[str, Dict[str, Any], Dict[str, Any], bool]
     add("MacBook Air M3 variant", *_pair(
         "Apple MacBook Air M3 13 inch 8GB 256GB",
         "Apple MacBook Air 13-inch M3 Chip 8 GB 256 GB", "Apple", "Apple"), True)
+
+    # Storage drives / pack variants
+    add("SanDisk 32GB vs 16GB variant", *_pair(
+        "Cruzer Blade 32GB, USB 2.0, Flash drive, Pendrive, Red, 5Y Warranty (SDCZ50-032G-I35)",
+        "SanDisk Cruzer Blade 16GB, USB 2.0, Flash drive, Pendrive, Red, 5Y Warranty 16 GB Pen Drive Compatible with Desktop Computer, Laptop USB 2.0 Plastic Case",
+        "SANDISK", "SanDisk"), False)
+    add("SanDisk 16GB exact variant", *_pair(
+        "SanDisk Cruzer Blade 16GB USB 2.0 Flash Drive Pendrive Red",
+        "SanDisk Cruzer Blade 16GB, USB 2.0, Flash drive, Pendrive, Red, 5Y Warranty 16 GB Pen Drive Compatible with Desktop Computer, Laptop USB 2.0 Plastic Case",
+        "SanDisk", "SanDisk"), True)
+    add("Pack of 2 vs Pack of 4", *_pair(
+        "Duracell AA Alkaline Batteries Pack of 2",
+        "Duracell AA Alkaline Batteries Pack of 4",
+        "Duracell", "Duracell"), False)
 
     return tests
 

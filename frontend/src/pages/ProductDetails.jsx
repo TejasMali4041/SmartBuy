@@ -289,9 +289,14 @@ function collectAttributes(offers) {
 }
 
 function extractVariantDetails(offers) {
-  const text = offers.map(getOfferTitle).join(" ");
+  const text = offers
+    .map(getOfferTitle)
+    .join(" ")
+    // Strip hyphenated manufacturer model codes (e.g. SDCZ50-032G-I35) so
+    // segments like "032G" are not misread as gram weights.
+    .replace(/\b[A-Z]{2,}[A-Z0-9]*(?:-[A-Z0-9]+)+\b/g, " ");
   const patterns = [
-    /\b\d+(?:\.\d+)?\s*(?:kg|g|mg|lb|lbs|litre|liter|litres|ml)\b/gi,
+    /\b(?:[1-9]\d*(?:\.\d+)?|0\.\d+)\s*(?:kg|g|mg|lb|lbs|litre|liter|litres|ml)\b/gi,
     /\b\d+(?:\.\d+)?\s*(?:inch|inches|")\b/gi,
     /\b\d+(?:\.\d+)?\s*(?:gb|tb|mb)\b/gi,
     /\b\d+\s*gb\s*ram\b/gi,
@@ -308,7 +313,7 @@ function extractVariantDetails(offers) {
 
   const unique = new Map();
   for (const value of values.map((v) => v.replace(/\s+/g, " ").trim())) {
-    const key = value.toLowerCase();
+    const key = value.toLowerCase().replace(/\s+/g, "");
     if (!unique.has(key)) unique.set(key, value);
   }
 
@@ -526,7 +531,7 @@ function ProductDetails() {
             <strong>
               Match {Math.round(comparison?.match?.score ?? comparison?.score ?? 0)}%
             </strong>
-            <span>Same product family across marketplaces</span>
+            <span>Matched product &amp; variant across marketplaces</span>
           </div>
 
           <p className="product-description">{getDescription(comparison, offers)}</p>

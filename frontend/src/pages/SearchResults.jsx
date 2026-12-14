@@ -84,7 +84,7 @@ function isMarketplaceIdentifier(value) {
 }
 
 const VARIANT_PATTERNS = [
-  /\b\d+(?:\.\d+)?\s*(?:kg|g|mg|lb|lbs|litre|liter|liters|litres|ml)\b/gi,
+  /\b(?:[1-9]\d*(?:\.\d+)?|0\.\d+)\s*(?:kg|g|mg|lb|lbs|litre|liter|liters|litres|ml)\b/gi,
   /\b\d+(?:\.\d+)?\s*(?:inch|inches|")\b/gi,
   /\b\d+(?:\.\d+)?\s*(?:gb|tb|mb)\b/gi,
   /\b\d+\s*gb\s*ram\b/gi,
@@ -231,7 +231,9 @@ function getProductName(amazon, flipkart) {
 function extractVariants(amazon, flipkart) {
   const texts = [amazon?.title, flipkart?.title]
     .filter(Boolean)
-    .map(cleanTitle);
+    .map((t) =>
+      cleanTitle(t).replace(/\b[A-Z]{2,}[A-Z0-9]*(?:-[A-Z0-9]+)+\b/g, " ")
+    );
 
   const found = [];
 
@@ -243,17 +245,19 @@ function extractVariants(amazon, flipkart) {
   }
 
   // Keep meaningful variants, normalize casing/spacing, and avoid duplicates.
-  return unique(
-    found
-      .map((value) =>
-        value
-          .replace(/\s+/g, " ")
-          .replace(/wi fi/i, "Wi-Fi")
-          .replace(/wifi/i, "Wi-Fi")
-          .trim()
-      )
-      .filter((value) => value.length > 1)
-  ).slice(0, 6);
+  const deduped = new Map();
+  for (const raw of found) {
+    const cleaned = raw
+      .replace(/\s+/g, " ")
+      .replace(/wi fi/i, "Wi-Fi")
+      .replace(/wifi/i, "Wi-Fi")
+      .trim();
+    if (cleaned.length <= 1) continue;
+    const key = cleaned.toLowerCase().replace(/\s+/g, "");
+    if (!deduped.has(key)) deduped.set(key, cleaned);
+  }
+
+  return [...deduped.values()].slice(0, 6);
 }
 
 function getProductDescription(amazon, flipkart) {
@@ -564,7 +568,7 @@ export default function SearchResults() {
                 >
                   <div className="search-result-card-top">
                     <span>Match {getMatchScore(comparison)}%</span>
-                    <span>Same product family</span>
+                    <span>Matched product &amp; variant</span>
                   </div>
 
                   <div className="search-result-image-wrap">
